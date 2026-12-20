@@ -1,0 +1,16 @@
+name = "ip"
+main = "worker.js"
+compatibility_date = "2026-05-21"
+account_id = "daf5cb28dfef9d3b8b583e5f7a8982c3"
+
+preview_urls = false
+
+# Placement не задаём: воркер должен выполняться в точке, ближайшей к клиенту —
+# от неё зависят colo, RTT и вид сканера портов. В облаке placement тоже пуст.
+
+# Стили и клиентский код — обычные файлы, в воркер попадают строками.
+# Так client.js проверяется `node --check` и читается без экранирования.
+[[rules]]
+type = "Text"
+globs = ["**/*.css", "**/client.js"]
+fallthrough = true

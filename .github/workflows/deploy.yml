@@ -1,0 +1,48 @@
+name: Deploy to Cloudflare Workers
+
+# Deploy only when the Worker itself changes; docs-only commits do not redeploy.
+on:
+  push:
+    branches: [main]
+    paths:
+      - worker.js
+      - page.js
+      - client.js
+      - net.js
+      - style.css
+      - wrangler.toml
+      - package.json
+      - package-lock.json
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check client.js syntax
+        run: node --check client.js
+
+      - name: Deploy to Cloudflare Workers
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

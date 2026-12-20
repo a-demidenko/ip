@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+wrangler.toml.bak
+*.log
+.DS_Store
+.env*
+.dev.vars*
+.dry-run/
+shot-*.png
+
+# Internal workspace notes — kept locally, not published
+CLAUDE.md
+log.md
+backups/

@@ -1,0 +1,111 @@
+/* ip — один экран: мой IP сверху, поиск, вердикт, список разделов.
+   Шрифты только системные: страница должна рисоваться мгновенно и без внешних запросов. */
+
+:root {
+  --bg: #151a21; --bg-2: #1b222b; --bg-3: #222b36; --line: #2b3542;
+  --text: #e4eaf1; --muted: #8796a6; --link: #86b5ff;
+  --ok: #4fc383; --warn: #e3b341; --bad: #f0716b; --wait: #4a5663;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f7fa; --bg-2: #ffffff; --bg-3: #eef2f6; --line: #dce3eb;
+    --text: #1a2330; --muted: #5f6d7d; --link: #1f5fbf;
+    --ok: #1d8a4a; --warn: #9a6400; --bad: #c4352e; --wait: #c3ccd6;
+    color-scheme: light;
+  }
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--bg); color: var(--text); font: 15px/1.45 var(--sans);
+  max-width: 780px; margin: 0 auto; padding: 18px 16px 48px;
+}
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono, td.v, .big, .sum, .list, pre, input { font-family: var(--mono); }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Шапка: кнопка «Мой IP» и поиск в одну строку. Кнопка — полная перезагрузка: проверка заново */
+header { display: flex; align-items: center; gap: 14px; margin-bottom: 28px; }
+.brand {
+  font-weight: 500; color: var(--text); white-space: nowrap;
+  background: var(--bg-3); border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px;
+}
+.brand:hover { text-decoration: none; border-color: var(--muted); }
+form { display: flex; flex: 1; gap: 8px; }
+input, select, button {
+  font: inherit; color: var(--text); background: var(--bg-2); border: 1px solid var(--line);
+  border-radius: 6px; padding: 7px 10px; min-width: 0;
+}
+input { flex: 1; font-size: 14px; }
+input::placeholder { color: var(--muted); font-family: var(--sans); }
+button { cursor: pointer; background: var(--bg-3); white-space: nowrap; }
+button:hover { border-color: var(--muted); }
+button:disabled { opacity: .5; cursor: default; }
+
+/* Заголовок результата: главное значение крупно, одна строка контекста под ним */
+.hero { margin-bottom: 22px; }
+.big { font-size: 34px; line-height: 1.15; font-weight: 500; letter-spacing: -.01em; word-break: break-all; }
+.sub { color: var(--muted); font-size: 14px; margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.sub b { color: var(--text); font-weight: 500; }
+
+/* Вердикт: точка состояния и одна фраза */
+.verdict { list-style: none; margin: 0 0 26px; display: grid; gap: 7px; }
+.verdict li { display: flex; gap: 10px; align-items: baseline; font-size: 14px; }
+.verdict li.wait { color: var(--muted); }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); position: relative; top: -1px; }
+.ok .dot { background: var(--ok); } .warn .dot { background: var(--warn); }
+.bad .dot { background: var(--bad); } .info .dot { background: var(--muted); }
+.ok { color: inherit; } .bad { color: inherit; }
+.s-ok { color: var(--ok); } .s-warn { color: var(--warn); } .s-bad { color: var(--bad); }
+
+/* Разделы: строка «название — сводка — шеврон», тело раскрывается по клику */
+.rows { border-top: 1px solid var(--line); }
+.row { border-bottom: 1px solid var(--line); }
+.head {
+  width: 100%; display: grid; grid-template-columns: 128px 1fr 18px; align-items: baseline; gap: 12px;
+  background: none; border: 0; border-radius: 0; padding: 11px 2px; text-align: left; color: inherit;
+}
+.head:hover { background: var(--bg-2); }
+.label { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.sum { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 2px 16px; overflow: hidden; }
+.sum .s-ok, .sum .s-warn, .sum .s-bad { font-weight: 500; }
+.chev { width: 8px; height: 8px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); justify-self: end; position: relative; top: -2px; transition: transform .15s; }
+.row.open .chev { transform: rotate(-135deg); top: 2px; }
+.body { display: none; padding: 2px 2px 14px; }
+.row.open .body { display: block; }
+.body > .hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; max-width: 70ch; }
+
+/* Таблица «ключ — значение» внутри раздела */
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+td { padding: 5px 8px 5px 0; vertical-align: top; }
+td.k { color: var(--muted); width: 180px; white-space: nowrap; }
+td.v { word-break: break-all; }
+tr + tr td { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.list { font-size: 13px; line-height: 1.65; max-height: 380px; overflow: auto; word-break: break-all; }
+pre { font-size: 12.5px; white-space: pre-wrap; word-break: break-all; max-height: 420px; overflow: auto; background: var(--bg-2); padding: 10px 12px; border-radius: 6px; }
+.tag { display: inline-block; font: 11.5px/1.5 var(--sans); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; margin-left: 6px; vertical-align: 1px; }
+details > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 8px 0; list-style: none; }
+details > summary::before { content: ""; display: inline-block; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); margin: 0 10px 2px 2px; }
+details[open] > summary::before { transform: rotate(45deg); margin-bottom: 4px; }
+.ctl { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 12px; }
+.ctl input, .ctl select { flex: 1 1 140px; }
+.empty { color: var(--muted); font-size: 13.5px; padding: 6px 0; }
+
+footer { margin-top: 36px; color: var(--muted); font-size: 12.5px; display: flex; gap: 16px; flex-wrap: wrap; }
+
+@media (max-width: 560px) {
+  body { padding: 12px 12px 40px; }
+  header { flex-wrap: wrap; gap: 10px; }
+  form { flex-basis: 100%; }
+  .big { font-size: 26px; }
+  .head { grid-template-columns: 1fr 18px; }
+  .sum { grid-column: 1 / -1; }
+  .chev { grid-row: 1; grid-column: 2; }
+  td.k { width: 120px; white-space: normal; }
+}
