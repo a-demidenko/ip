@@ -12,3 +12,6 @@ shot-*.png
 CLAUDE.md
 log.md
 backups/
+
+# Память агентов Claude — локальная
+.claude/
