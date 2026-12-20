@@ -22,12 +22,16 @@ is loaded from third parties for looks. The interface is in Russian.
 
 **My IP** (`/`)
 
+- a summary line first: everything matches, or exactly what does not;
+- the address and country Claude and OpenAI see: the browser asks `/cdn-cgi/trace` on their domains;
 - IPv4 and IPv6, country, city, AS, PTR; the address is rendered on the server and visible before scripts load;
 - WebRTC leak;
 - DNS resolvers and DNS leak: the resolver sits in the ISP network while the connection goes through another network;
 - an intermediary between the browser and Cloudflare: the gap between edge RTT and browser RTT;
 - split routing: the Worker and `1.1.1.1` see different addresses, IPv6 goes through another network;
 - browser time zone vs. IP geolocation;
+- link to Cloudflare: 64 KB from `speed.cloudflare.com`, RTT, loss and retransmits, a cut-off at ~16 KB;
+- TLS intermediary: Chromium 131+ without the post-quantum key `X25519MLKEM768`;
 - address reputation (proxycheck.io), TLS, HTTP version.
 
 **Search** (`/?q=`) — IP, domain, URL or AS, without reloading the page:
@@ -40,20 +44,21 @@ is loaded from third parties for looks. The interface is in Russian.
 ## How it works
 
 Everything that has a public API with CORS is queried by the browser itself: Cloudflare DoH, RIPEstat, RDAP,
-Shodan InternetDB, Cert Spotter, PeeringDB, Globalping, DNSBL over DoH. The Worker does only what the browser
-cannot: TCP sockets, requests that need a key, and sites without CORS. This keeps the page on the free plan.
+Shodan InternetDB, Cert Spotter, PeeringDB, Globalping, DNSBL over DoH, services' `/cdn-cgi/trace`, `speed.cloudflare.com`. The Worker does only what the browser
+cannot: TCP sockets, requests that need a key, and sites without CORS. Heavy parts of a domain search (sitemap,
+Web Archive, AXFR) run only when their section is expanded. This keeps the page on the free plan.
 
 | Route | What | Worker calls |
 |---|---|---|
-| `/` | "my IP" page | 3 (`/`, `/ptr`, `/rep`) |
+| `/` | "my IP" page | 2 (`/`, `/rep`) |
 | `/?q=` | search; in-page navigation uses `history.pushState` | 0 |
 | `/ip` | IP as a single line — for `curl` | 1 |
 | `/api` | data of `/` as JSON | 1 |
 | `/ptr?ip=` | PTR of any IP | 1 |
 | `/rep?ip=` | proxycheck.io reputation | 1 |
 | `/whois?q=` | whois over TCP 43: IANA → TLD server → registrar | 1 |
-| `/site?d=&what=home\|sitemap\|wayback` | site home page, robots and sitemap, Web Archive | 1 per part |
-| `/axfr?d=` | zone transfer over TCP 53 from every NS | 1 |
+| `/site?d=&what=home\|sitemap\|wayback` | site home page; robots and sitemap, Web Archive — on expand | 1 per part |
+| `/axfr?d=` | zone transfer over TCP 53 from every NS, on expand | 1 |
 | `/scan?host=&ports=` | TCP scanner from the edge, up to 50 ports | 1 per 40 ports |
 
 ```bash

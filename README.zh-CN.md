@@ -21,12 +21,16 @@
 
 **我的 IP**（`/`）
 
+- 第一行是汇总：一切一致，或具体哪些不一致；
+- Claude 和 OpenAI 看到的地址和国家：浏览器请求它们域名上的 `/cdn-cgi/trace`；
 - IPv4 和 IPv6、国家、城市、AS、PTR；地址在服务器端渲染，脚本加载前即可看到；
 - WebRTC 泄漏；
 - DNS 解析器与 DNS 泄漏：解析器位于运营商网络，而连接经由另一个网络；
 - 浏览器与 Cloudflare 之间的中间节点：边缘 RTT 与浏览器 RTT 的差距；
 - 分流路由：Worker 与 `1.1.1.1` 看到的地址不同，IPv6 走另一个网络；
 - 浏览器时区与 IP 地理位置对比；
+- 与 Cloudflare 的链路：从 `speed.cloudflare.com` 下载 64 KB，RTT、丢包和重传，约 16 KB 处断开；
+- TLS 中间人：Chromium 131+ 却没有后量子密钥 `X25519MLKEM768`；
 - 地址信誉（proxycheck.io）、TLS、HTTP 版本。
 
 **搜索**（`/?q=`）— IP、域名、URL 或 AS，不刷新页面：
@@ -39,20 +43,20 @@
 ## 工作原理
 
 凡是提供带 CORS 的公共 API 的数据，都由浏览器直接请求：Cloudflare DoH、RIPEstat、RDAP、Shodan InternetDB、
-Cert Spotter、PeeringDB、Globalping、经 DoH 查询的 DNSBL。Worker 只做浏览器做不到的事：TCP 套接字、需要密钥
-的请求、没有 CORS 的网站。因此页面可以留在免费套餐内。
+Cert Spotter、PeeringDB、Globalping、经 DoH 查询的 DNSBL、各服务的 `/cdn-cgi/trace`、`speed.cloudflare.com`。Worker 只做浏览器做不到的事：TCP 套接字、需要密钥
+的请求、没有 CORS 的网站。域名搜索中较重的部分（sitemap、Web Archive、AXFR）只在展开对应分区时运行。因此页面可以留在免费套餐内。
 
 | 路由 | 内容 | Worker 调用次数 |
 |---|---|---|
-| `/` | “我的 IP”页面 | 3（`/`、`/ptr`、`/rep`） |
+| `/` | “我的 IP”页面 | 2（`/`、`/rep`） |
 | `/?q=` | 搜索；页内跳转使用 `history.pushState` | 0 |
 | `/ip` | 单行 IP，供 `curl` 使用 | 1 |
 | `/api` | `/` 的数据，JSON 格式 | 1 |
 | `/ptr?ip=` | 任意 IP 的 PTR | 1 |
 | `/rep?ip=` | proxycheck.io 信誉 | 1 |
 | `/whois?q=` | 经 TCP 43 的 whois：IANA → 顶级域服务器 → 注册商 | 1 |
-| `/site?d=&what=home\|sitemap\|wayback` | 网站首页、robots 与 sitemap、Web Archive | 每部分 1 |
-| `/axfr?d=` | 经 TCP 53 向每个 NS 发起区域传送 | 1 |
+| `/site?d=&what=home\|sitemap\|wayback` | 网站首页；robots 与 sitemap、Web Archive 在展开时加载 | 每部分 1 |
+| `/axfr?d=` | 经 TCP 53 向每个 NS 发起区域传送，展开时运行 | 1 |
 | `/scan?host=&ports=` | 从边缘发起的 TCP 端口扫描，最多 50 个端口 | 每 40 个端口 1 |
 
 ```bash

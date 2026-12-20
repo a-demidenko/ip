@@ -1,6 +1,7 @@
 // ip — клиентская часть. Одна страница: мой IP (/) и поиск (/?q=...).
 // Открытые источники с CORS браузер спрашивает сам (DoH, RIPEstat, RDAP, Shodan, CT, bash.ws,
-// proxycheck). Воркер — только там, где браузер не может: /ptr, /scan, /whois, /site.
+// /cdn-cgi/trace сервисов, speed.cloudflare.com). Воркер — только там, где браузер не может:
+// /rep (ключ proxycheck), /scan, /whois, /site, /axfr.
 // Файл попадает в воркер строкой (см. wrangler.toml), поэтому без import/export.
 (() => {
 "use strict";
@@ -11,7 +12,9 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const st = (level, s) => '<span class="s-' + level + '">' + s + "</span>";
 const lnk = (q, text) => '<a href="/?q=' + encodeURIComponent(q) + '">' + esc(text ?? q) + "</a>";
-const ext = (url, text) => '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(text) + "</a>";
+// Ссылка наружу — только http(s): адреса из PeeringDB, proxycheck, sitemap приходят от чужих серверов
+const safeUrl = (url) => { try { const u = new URL(url); return u.protocol === "https:" || u.protocol === "http:" ? u.href : null; } catch { return null; } };
+const ext = (url, text) => { const u = safeUrl(url); return u ? '<a href="' + esc(u) + '" target="_blank" rel="noopener">' + esc(text) + "</a>" : esc(text); };
 const tag = (s) => '<span class="tag">' + esc(s) + "</span>";
 const muted = (s) => '<span class="empty">' + esc(s) + "</span>";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -72,10 +75,14 @@ const dohRaw = (name, type, resolver) => getJSON((resolver || "https://cloudflar
 const doh = async (name, type) => ((await dohRaw(name, type)).Answer || []).map((a) => ({ type: a.type, data: a.data, ttl: a.TTL }));
 const dohOf = (name, type) => doh(name, type).then((a) => a.filter((x) => x.type === TYPE[type]).map((x) => x.data));
 const ripe = (call, res, extra) => getJSON("https://stat.ripe.net/data/" + call + "/data.json?resource=" + encodeURIComponent(res) + (extra || ""), 15000).then((j) => j.data);
+// Репутация — вызов воркера и квота proxycheck; ответ держим в вкладке 30 минут
 const proxycheck = async (ip) => {
+  const key = "ip.rep." + ip;
+  try { const c = JSON.parse(sessionStorage.getItem(key) || "null"); if (c && Date.now() - c.t < 1800000) return c.v; } catch {}
   const r = await fetch("/rep?ip=" + encodeURIComponent(ip), { signal: AbortSignal.timeout(12000), cache: "no-store" });
   const j = await r.json();
   if (!r.ok || j.error) throw new Error(j.error || "нет ответа");
+  try { sessionStorage.setItem(key, JSON.stringify({ t: Date.now(), v: j })); } catch {}
   return j;
 };
 // Типы сетей proxycheck.io по-русски
@@ -98,7 +105,7 @@ const dnsblCheck = (ip) => ip.includes(":") ? Promise.resolve(null) : Promise.al
   try { const a = (await dohOf(revv4(ip) + "." + zone, "A")).filter((x) => !/^127\.255\.255\./.test(x)); return { name, listed: a.length > 0, codes: a }; }
   catch { return { name, error: true }; }
 }));
-const torExit = async (ip) => { if (ip.includes(":")) return false; try { return (await dohOf(revv4(ip) + ".dnsel.torproject.org", "A")).length > 0; } catch { return false; } };
+const torExit = async (ip) => { if (ip.includes(":")) return false; try { return (await dohOf(revv4(ip) + ".dnsel.torproject.org", "A")).length > 0; } catch { return null; } };
 const rpki = (asn, prefix) => ripe("rpki-validation", "AS" + String(asn).replace(/^AS/i, ""), "&prefix=" + encodeURIComponent(prefix)).then((d) => d.status).catch(() => null);
 const peeringdb = (asn) => getJSON("https://www.peeringdb.com/api/net?asn=" + String(asn).replace(/^AS/i, "") + "&fields=name,info_type,info_scope,info_traffic,website", 12000).then((j) => (j.data || [])[0] || null).catch(() => null);
 const PDB_TYPE = { "NSP": "магистральный провайдер", "Content": "контент", "Cable/DSL/ISP": "домашний ISP", "Enterprise": "предприятие", "Educational/Research": "наука", "Non-Profit": "НКО", "Route Server": "route server", "Network Services": "сетевые услуги" };
@@ -112,21 +119,48 @@ const globalping = async (type, target, opts, country = "RU", limit = 3) => {
   throw new Error("таймаут");
 };
 
+// Выход к сервисам: /cdn-cgi/trace на сайтах за Cloudflare отдаёт CORS * — браузер сам видит,
+// с какого адреса и из какой страны к сервису приходит его запрос. 0 вызовов воркера.
+const SERVICES_TRACE = [["Claude", "claude.ai"], ["Claude API", "api.anthropic.com"], ["ChatGPT", "chatgpt.com"], ["OpenAI API", "api.openai.com"]];
+// Страны, где Anthropic и OpenAI обычно не обслуживают
+const AI_BLOCKED = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "CU", "SY"]);
+// Chromium с версии 131 по умолчанию договаривается о ключе X25519MLKEM768
+const chromiumMajor = () => {
+  const m = /"Chromium";v="(\d+)"/.exec(S.http && S.http.secChUa || "") || /Chrome\/(\d+)/.exec(S.http && S.http.userAgent || "");
+  return m && !/Firefox|FxiOS/.test(S.http.userAgent || "") ? Number(m[1]) : null;
+};
+
 // ─── Элементы страницы ─────────────────────────────────────
 const hero = {
   title: (html) => { $("h-title").innerHTML = html; },
   sub: (parts) => { $("h-sub").innerHTML = parts.filter(Boolean).map((p) => "<span>" + p + "</span>").join(""); },
 };
 const verdicts = $("verdict"), rowsEl = $("rows");
-function verdict(text) {
+// Сводка «что не сходится» — первой строкой; пересчитывается при каждом вердикте
+let summary = null;
+const verdictList = [];
+const renderSummary = () => {
+  if (!summary) return;
+  const live = verdictList.filter((v) => v.li.isConnected);
+  const bad = live.filter((v) => v.level === "warn" || v.level === "bad");
+  const wait = live.filter((v) => v.level === "wait").length;
+  const unknown = live.filter((v) => v.level === "info").map((v) => v.label);
+  if (bad.length) summary.set(bad.some((v) => v.level === "bad") ? "bad" : "warn", "Не сходится: " + esc(bad.map((v) => v.label).join(", ")) + (wait ? " (ещё проверяю)" : ""));
+  else if (wait) summary.set("wait", "Сводка: проверяю, готово " + (live.length - wait) + " из " + live.length);
+  else summary.set("ok", "Всё сходится: " + (live.length - unknown.length) + " проверок" + (unknown.length ? ", не проверено: " + esc(unknown.join(", ")) : ""));
+};
+function verdict(text, isSummary) {
   const li = document.createElement("li");
   li.className = "wait";
   li.innerHTML = '<span class="dot"></span><span>' + esc(text) + "</span>";
   verdicts.append(li);
-  return {
-    set: (level, html) => { li.className = level; li.lastChild.innerHTML = html; },
-    remove: () => li.remove(),
+  const v = { li, label: text.split(":")[0], level: "wait" };
+  const api = {
+    set: (level, html) => { li.className = level; li.lastChild.innerHTML = html; v.level = level; if (!isSummary) renderSummary(); },
+    remove: () => { li.remove(); renderSummary(); },
   };
+  if (!isSummary) verdictList.push(v);
+  return api;
 }
 function row(id, label, hintText) {
   const sec = document.createElement("section");
@@ -135,7 +169,8 @@ function row(id, label, hintText) {
     '</span><span class="sum"><span>…</span></span><span class="chev"></span></button><div class="body"></div>';
   const sum = sec.querySelector(".sum"), body = sec.querySelector(".body"), head = sec.querySelector(".head");
   const key = "ip.open." + id;
-  const open = (on) => { sec.classList.toggle("open", on); head.setAttribute("aria-expanded", on); try { localStorage.setItem(key, on ? "1" : ""); } catch {} };
+  let lazy = null; // загрузка по первому раскрытию: тяжёлые части стоят вызовов воркера
+  const open = (on) => { sec.classList.toggle("open", on); head.setAttribute("aria-expanded", on); try { localStorage.setItem(key, on ? "1" : ""); } catch {} if (on && lazy) { const f = lazy; lazy = null; f(); } };
   head.onclick = () => open(!sec.classList.contains("open"));
   try { if (localStorage.getItem(key) === "1") open(true); } catch {}
   rowsEl.append(sec);
@@ -147,10 +182,12 @@ function row(id, label, hintText) {
     body: (html) => { content = html; render(); },
     fail: (e) => { content = muted(errText(e)); render(); sum.innerHTML = "<span>" + esc(errText(e)) + "</span>"; },
     open,
+    // fn — при первом раскрытии; раздел уже открыт (запомнен браузером) — сразу
+    onOpen: (fn, note) => { if (sec.classList.contains("open")) { fn(); return; } lazy = fn; parts = [note || "раскрыть, чтобы проверить"]; sum.innerHTML = "<span>" + esc(parts[0]) + "</span>"; content = muted(parts[0]); render(); },
   };
 }
 const fill = (r, fn) => fn().catch((e) => r.fail(e));
-const reset = () => { verdicts.innerHTML = ""; rowsEl.innerHTML = ""; };
+const reset = () => { verdicts.innerHTML = ""; rowsEl.innerHTML = ""; summary = null; verdictList.length = 0; };
 
 // ═══════ Мой IP ════════════════════════════════════════════
 function mine() {
@@ -163,51 +200,86 @@ function mine() {
   const subBase = [esc(S.ip.family), S.geo.country ? flag(S.geo.country) + esc(place(S.geo.country, S.geo.city)) : null, S.network.asn ? "AS" + esc(S.network.asn) + " " + esc(S.network.org) : null];
   hero.sub(subBase);
 
+  summary = verdict("Сводка: проверяю", true);
+  const vSvc = verdict("Выход к сервисам: проверяю");
   const vRtc = verdict("WebRTC: проверяю");
   const vProxy = verdict("Посредник между браузером и Cloudflare: проверяю");
+  const vTls = verdict("TLS: проверяю");
+  const vLine = verdict("Связь с Cloudflare: проверяю");
   const vRoute = verdict("Маршрут IPv4 и IPv6: проверяю");
   const vTz = verdict("Часовой пояс: проверяю");
   const vDns = verdict("DNS-резолверы: проверяю");
   const vRep = verdict("Репутация адреса: проверяю");
 
-  const rConn = row("conn", "Соединение", "IPv4 и IPv6 — запрос на 1.1.1.1 и 2606:4700:4700::1111 по адресу, без DNS: браузер не может подменить протокол. RTT Cloudflare — до того, кто открыл соединение; RTT браузера — до самого браузера.");
+  // RTT браузера: requestStart→responseStart навигации ≈ один круг браузер↔Cloudflare
+  const nav0 = performance.getEntriesByType("navigation")[0];
+  const navRtt = nav0 && nav0.responseStart ? Math.round(nav0.responseStart - nav0.requestStart) : null;
+  const rConn = row("conn", "Соединение", "IPv4 и IPv6 — запрос на 1.1.1.1 и 2606:4700:4700::1111 по адресу, без DNS: браузер не может подменить протокол. RTT Cloudflare — до того, кто открыл соединение; RTT браузера — до самого браузера. Потери и ретрансмиты — по замеру speed.cloudflare.com (заголовок Server-Timing).");
+  const rSvc = row("svc", "Сервисы", "Адрес и страна, которые видят сами сервисы: запрос из браузера к /cdn-cgi/trace на их домене. Разный адрес у разных сервисов — раздельная маршрутизация по доменам.");
   const rNet = row("net", "Сеть");
   const rGeo = row("geo", "Гео и время", "Страна и город — по базе Cloudflare для адреса соединения.");
-  const rRep = row("rep", "Репутация", "proxycheck.io без ключа: тип сети, признак VPN и прокси, оператор. Домашний адрес с пометкой «прокси» — признак прокси-SDK на каком-то устройстве в сети.");
+  const rRep = row("rep", "Репутация", "proxycheck.io через воркер (ключ серверный): тип сети, признак VPN и прокси, оператор. Домашний адрес с пометкой «прокси» — признак прокси-SDK на каком-то устройстве в сети.");
   const rRtc = row("rtc", "WebRTC", "srflx — адрес, который STUN-сервер увидел снаружи. Если он не совпадает с адресом соединения, WebRTC идёт мимо прокси. host .local — mDNS, норма.");
   const rDns = row("dns", "DNS-резолверы", "Браузер резолвит уникальные имена bash.ws, сервис показывает, какие серверы пришли за ними.");
   const rBrowser = row("browser", "Браузер");
   const rHeaders = row("headers", "Заголовки запроса");
 
+  // Связь с Cloudflare: 64 КБ со speed.cloudflare.com (CORS *, 0 вызовов воркера). Server-Timing cfL4 — RTT,
+  // потери и ретрансмиты TCP со стороны кромки. Обрыв на ~16 КБ — провайдер режет соединения с Cloudflare.
+  const lineDone = (async () => {
+    const SIZE = 65536;
+    let got = 0, q = null;
+    try {
+      const r = await fetch("https://speed.cloudflare.com/__down?bytes=" + SIZE, { cache: "no-store", signal: AbortSignal.timeout(10000) });
+      const l4 = /cfL4;desc="\?([^"]+)"/.exec(r.headers.get("server-timing") || "");
+      q = l4 ? Object.fromEntries(new URLSearchParams(l4[1])) : null;
+      const reader = r.body.getReader();
+      for (;;) { const { done, value } = await reader.read(); if (done) break; got += value.length; }
+    } catch (e) {
+      const kb = Math.round(got / 1024);
+      if (got >= 8192 && got < 40960) vLine.set("bad", "Связь с Cloudflare обрывается после " + kb + " КБ: провайдер ограничивает соединения с Cloudflare");
+      else if (got) vLine.set("warn", "Связь с Cloudflare: получено " + kb + " КБ из 64, дальше " + esc(errText(e)));
+      else vLine.set("info", "Связь с Cloudflare: speed.cloudflare.com не ответил (" + esc(errText(e)) + ")");
+      return muted("получено " + kb + " КБ из 64: " + errText(e));
+    }
+    const rtt = q && q.rtt ? Math.round(q.rtt / 1000) : null, lost = q ? Number(q.lost || 0) : 0, retrans = q ? Number(q.retrans || 0) : 0;
+    const l4txt = q ? "RTT " + rtt + " мс, мин. " + Math.round((q.min_rtt || 0) / 1000) + " мс, потерь " + lost + ", ретрансмитов " + retrans : "без Server-Timing";
+    if (lost || retrans) vLine.set("warn", "Связь с Cloudflare: 64 КБ получены, но есть потери — " + esc(l4txt));
+    else vLine.set("ok", "Связь с Cloudflare: 64 КБ получены без обрыва" + (rtt != null ? ", RTT " + rtt + " мс, потерь нет" : ""));
+    return "64 КБ получены, " + esc(l4txt);
+  })();
+
   // Соединение: IPv4, IPv6, PTR, WARP. Общий промис ждут WebRTC и репутация.
   const probes = (async () => {
     const probe = async (traceHost, fallback) => {
-      try { const t = parseTrace(await getText("https://" + traceHost + "/cdn-cgi/trace", 5000)); return { ip: t.ip, warp: t.warp }; }
-      catch { try { return { ip: (await getText(fallback, 5000)).trim() }; } catch (e) { return { error: errText(e) }; } }
+      try { const t = parseTrace(await getText("https://" + traceHost + "/cdn-cgi/trace", 5000)); return { ip: t.ip, warp: t.warp, src: traceHost }; }
+      catch { try { return { ip: (await getText(fallback, 5000)).trim(), src: new URL(fallback).hostname }; } catch (e) { return { error: errText(e) }; } }
     };
     const [v4, v6] = await Promise.all([probe("1.1.1.1", "https://api.ipify.org"), probe("[2606:4700:4700::1111]", "https://api6.ipify.org")]);
     const ptrIp = ip || v4.ip || v6.ip; // PTR адреса соединения: его и показываем под заголовком
     let ptr = null;
-    if (ptrIp) { try { ptr = (await getJSON("/ptr?ip=" + encodeURIComponent(ptrIp), 5000)).ptr; } catch {} }
+    if (ptrIp) { try { const a = await dohOf(arpa(ptrIp), "PTR"); ptr = a[0] ? host(a[0]) : null; } catch {} } // DoH из браузера: без вызова воркера
     const warp = v4.warp ?? v6.warp;
     rConn.sum([esc(S.http.protocol), esc(S.tls.version), edgeRtt != null ? edgeRtt + " мс" : null, esc(S.network.colo), v6.ip ? "IPv6 есть" : "IPv6 нет"]);
     rConn.body(kv([
       ["Адрес соединения", esc(ip) + (S.ip.family ? tag(S.ip.family) : "")],
-      ["IPv4", v4.ip ? esc(v4.ip) : muted("нет: " + v4.error)],
-      ["IPv6", v6.ip ? esc(v6.ip) : muted("нет: " + v6.error)],
+      ["IPv4", v4.ip ? esc(v4.ip) + (v4.src !== "1.1.1.1" ? tag("через " + v4.src) : "") : muted("нет: " + v4.error)],
+      ["IPv6", v6.ip ? esc(v6.ip) + (v6.src && !v6.src.startsWith("[") ? tag("через " + v6.src) : "") : muted("нет: " + v6.error)],
       ["PTR", ptr ? esc(ptr) + ' <span class="empty">(' + esc(ptrIp) + ")</span>" : muted("нет для " + ptrIp)],
       ["Протокол", esc(S.http.protocol)],
-      ["TLS", esc(S.tls.version) + (S.tls.cipher ? ", " + esc(S.tls.cipher) : "")],
+      ["TLS", esc(S.tls.version) + (S.tls.cipher ? ", " + esc(S.tls.cipher) : "") + (S.tls.keyExchangeGroup ? ", ключ " + esc(S.tls.keyExchangeGroup) : "")],
       ["ClientHello", S.tls.helloLength ? esc(S.tls.helloLength) + " байт, шифры " + esc(S.tls.ciphersSha1) + ", расширения " + esc(S.tls.extensionsSha1) : null],
       ["RTT Cloudflare", edgeRtt != null ? edgeRtt + " мс" + (quic ? " (QUIC)" : "") : null],
-      ["RTT браузера", '<span id="rtt-browser">…</span>'],
+      ["RTT браузера", navRtt != null ? navRtt + " мс" : null],
+      ["Линия (speed.cloudflare.com)", '<span id="line-l4">…</span>'],
       ["Датацентр Cloudflare", esc(S.network.colo)],
       ["CF-Ray", esc(S.ip.cfRay)],
       ["X-Forwarded-For", S.ip.xForwardedFor.length ? esc(S.ip.xForwardedFor.join(" → ")) : null],
       ["Cloudflare WARP", warp === "on" ? st("ok", "включён") : warp === "plus" ? st("ok", "WARP+") : warp === "off" ? "выключен" : null],
     ]));
     hero.sub([...subBase, ptr ? esc(ptr) : null]);
-    return { v4: v4.ip || null, v6: v6.ip || null, warp };
+    lineDone.then((t) => { const el = $("line-l4"); if (el) el.innerHTML = t; });
+    return { v4: v4.ip || null, v6: v6.ip || null, v4src: v4.src, v6src: v6.src, warp };
   })();
 
   // Чья сеть у адреса — по маршрутам BGP; один запрос на адрес
@@ -223,10 +295,11 @@ function mine() {
   (async () => {
     const p = await probes;
     const direct = cfV6 ? p.v6 : p.v4;
+    const viaCf = (cfV6 ? p.v6src : p.v4src) === (cfV6 ? "[2606:4700:4700::1111]" : "1.1.1.1");
     if (direct && ip && direct !== ip) {
       const [a1, a2] = await Promise.all([asnOf(ip), asnOf(direct)]);
       vRoute.set("warn", "Трафик идёт разными путями: до воркера с " + esc(ip) + (a1 ? " (" + esc(a1) + ")" : "") +
-        ", до 1.1.1.1 с " + esc(direct) + (a2 ? " (" + esc(a2) + ")" : "") + " — обход действует не на весь трафик");
+        ", до " + (viaCf ? "1.1.1.1" : esc(cfV6 ? p.v6src : p.v4src)) + " с " + esc(direct) + (a2 ? " (" + esc(a2) + ")" : "") + " — обход действует не на весь трафик");
       return;
     }
     if (p.v4 && p.v6) {
@@ -235,7 +308,44 @@ function mine() {
       else vRoute.set("ok", "IPv4 и IPv6 выходят через одну сеть" + (a4 ? ": " + esc(a4) : ""));
       return;
     }
+    if (!direct) { vRoute.set("info", "Маршрут не проверить: проба " + (cfV6 ? "IPv6" : "IPv4") + " до 1.1.1.1 не ответила"); return; }
     vRoute.set("ok", p.v6 ? "Один маршрут, только IPv6" : "Один маршрут, IPv6 нет");
+  })();
+
+  // Выход к сервисам: какой адрес и страну видят Claude и OpenAI
+  fill(rSvc, async () => {
+    const res = await Promise.all(SERVICES_TRACE.map(async ([name, h]) => {
+      try { return { name, h, t: parseTrace(await getText("https://" + h + "/cdn-cgi/trace", 6000)) }; }
+      catch (e) { return { name, h, error: errText(e) }; }
+    }));
+    const okRes = res.filter((x) => x.t && x.t.ip);
+    const p = await probes;
+    const mineSet = new Set([ip, p.v4, p.v6].filter(Boolean));
+    const where = (x) => esc(x.t.ip) + " (" + esc(country(x.t.loc) || x.t.loc || "?") + ")";
+    rSvc.sum([okRes.length + " из " + res.length + " ответили", ...[...new Set(okRes.map((x) => x.t.loc))].map((cc) => esc(country(cc)))]);
+    rSvc.body(kv(res.map((x) => [esc(x.name) + tag(x.h), x.t
+      ? esc(x.t.ip) + (mineSet.has(x.t.ip) ? "" : tag("другой адрес")) + ", " + esc(country(x.t.loc) || x.t.loc) +
+        (AI_BLOCKED.has(x.t.loc) ? " " + st("bad", "сервис здесь не работает") : "") +
+        '<br><span class="empty">' + esc([x.t.colo, x.t.http, x.t.tls, x.t.kex, x.t.warp && x.t.warp !== "off" ? "WARP " + x.t.warp : null].filter(Boolean).join(", ")) + "</span>"
+      : muted("нет ответа: " + x.error)])));
+    const failed = res.length - okRes.length;
+    const tail = failed ? " (" + failed + " не ответили)" : "";
+    if (!okRes.length) { vSvc.set("info", "Выход к сервисам не проверить: Claude и OpenAI не ответили"); return; }
+    const blocked = okRes.filter((x) => AI_BLOCKED.has(x.t.loc));
+    const other = okRes.filter((x) => !mineSet.has(x.t.ip));
+    if (blocked.length) vSvc.set("bad", "Сервис видит страну, где он не работает: " + blocked.map((x) => esc(x.name) + " — " + where(x)).join(", ") + tail);
+    else if (other.length) vSvc.set("warn", "Сервисы видят другой адрес, чем эта страница: " + other.map((x) => esc(x.name) + " — " + where(x)).join(", ") + " — раздельная маршрутизация по доменам" + tail);
+    else vSvc.set("ok", "Claude и OpenAI видят тот же адрес: " + [...new Set(okRes.map(where))].join(", ") + tail);
+  });
+
+  // TLS: Chromium 131+ договаривается о постквантовом ключе. Другая группа — TLS открыл не браузер
+  (() => {
+    const kex = S.tls.keyExchangeGroup, cm = chromiumMajor();
+    if (!kex) { vTls.remove(); return; }
+    const pq = /MLKEM|Kyber/i.test(kex);
+    if (cm && cm >= 131 && !pq) vTls.set("warn", "TLS-соединение открыл не браузер: Chromium " + cm + " договаривается о X25519MLKEM768, а пришёл " + esc(kex) + " — посредник с расшифровкой (антивирус, SSL-инспекция) или постквантовый обмен выключен политикой");
+    else if (pq) vTls.set("ok", "TLS открыл сам браузер: постквантовый обмен ключом " + esc(kex));
+    else vTls.set("info", "TLS: обмен ключом " + esc(kex) + " — для этого браузера сравнить не с чем");
   })();
 
   // Сеть
@@ -279,10 +389,8 @@ function mine() {
 
   // Разрыв RTT: requestStart→responseStart навигации ≈ один круг браузер↔Cloudflare
   (() => {
-    const nav = performance.getEntriesByType("navigation")[0];
-    if (!nav || !nav.responseStart) { vProxy.set("info", "Посредник: нет Navigation Timing"); return; }
-    const br = Math.round(nav.responseStart - nav.requestStart);
-    const el = $("rtt-browser"); if (el) el.textContent = br + " мс";
+    if (navRtt == null) { vProxy.set("info", "Посредник: нет Navigation Timing"); return; }
+    const br = navRtt;
     if (edgeRtt == null) { vProxy.set("info", "Посредник: Cloudflare не отдал RTT"); return; }
     const gap = br - edgeRtt;
     if (gap > 30 && br > 2 * edgeRtt) vProxy.set("warn", "Соединение с Cloudflare открыл посредник: RTT браузера " + br + " мс против " + edgeRtt + " мс у кромки — прокси (VLESS, SOCKS, HTTP)");
@@ -334,7 +442,7 @@ function mine() {
     } catch (e) {
       rows = [["proxycheck.io", st("warn", "отказ") + ' <span class="empty">' + esc(errText(e)) + "</span>"]];
       summary = ["proxycheck.io отказал"];
-      vRep.set("warn", "Репутация: " + REP_DENIED);
+      vRep.set("info", "Репутация: " + REP_DENIED);
     }
     const p = await probes;
     rows.push(["Cloudflare WARP", p.warp === "on" ? st("ok", "включён") : p.warp === "plus" ? st("ok", "WARP+") : p.warp === "off" ? "выключен" : muted("нет данных")]);
@@ -418,7 +526,7 @@ function ipLookup(ip) {
   const vShodan = verdict("Shodan: проверяю");
   const rNet = row("ip-net", "Сеть", "Префикс и AS — по данным RIPEstat (маршруты BGP), контакт abuse — из базы RIR. RPKI — подпись маршрута владельцем сети. Тип сети — PeeringDB.");
   const rOwner = row("ip-owner", "Владелец", "Запись RDAP у регионального регистратора.");
-  const rGeo = row("ip-geo", "Гео и репутация", "Гео — MaxMind GeoLite через RIPEstat; репутация — proxycheck.io без ключа.");
+  const rGeo = row("ip-geo", "Гео и репутация", "Гео — MaxMind GeoLite через RIPEstat; репутация — proxycheck.io через воркер.");
   const rList = row("ip-list", "Чёрные списки", "Запрос reversed-ip.<зона> через DoH к пяти DNSBL и к Tor DNSEL. Листинг чаще про рассылку спама с адреса, чем про сам сервер.");
   const rShodan = row("ip-shodan", "Shodan", "Что Shodan видел при своих обходах. Это не наш скан, данные бывают старыми.");
   const rDoms = row("ip-doms", "Домены на адресе", "HackerTarget и ip.thc.org — пассивный DNS, Shodan — имена из сертификатов. Полного списка не даёт никто.");
@@ -450,13 +558,14 @@ function ipLookup(ip) {
     if (ip.includes(":")) { vList.set("info", "Чёрные списки: для IPv6 не проверяются"); rList.sum(["IPv6 не проверяется"]); rList.body(muted("DNSBL работают по IPv4")); return; }
     const [bl, tor] = await Promise.all([dnsblCheck(ip), torExit(ip)]);
     const listed = bl.filter((x) => x.listed);
-    const errs = bl.filter((x) => x.error).length;
+    const errs = bl.filter((x) => x.error).length, answered = bl.length - errs;
     const flags = [...listed.map((x) => x.name), tor ? "Tor exit" : null].filter(Boolean);
-    if (flags.length) vList.set(tor || listed.length ? "warn" : "ok", "Адрес числится: " + esc(flags.join(", ")));
-    else vList.set("ok", "В чёрных списках не числится" + (errs ? " (" + errs + " не ответили)" : ""));
-    rList.sum([listed.length ? st("warn", listed.length + " из " + bl.length) : "чист", tor ? st("warn", "Tor exit") : null]);
+    if (flags.length) vList.set("warn", "Адрес числится: " + esc(flags.join(", ")));
+    else if (!answered) vList.set("info", "Чёрные списки не проверить: ни один из " + bl.length + " не ответил");
+    else vList.set("ok", "В чёрных списках не числится: проверено " + answered + " из " + bl.length + (tor === null ? ", Tor DNSEL не ответил" : ""));
+    rList.sum([listed.length ? st("warn", listed.length + " из " + bl.length) : answered ? "чист, " + answered + " из " + bl.length : "нет ответа", tor ? st("warn", "Tor exit") : null]);
     rList.body(kv([...bl.map((x) => [esc(x.name), x.error ? muted("нет ответа") : x.listed ? st("warn", "числится " + esc(x.codes.join(", "))) : st("ok", "нет")]),
-      ["Tor exit node", tor ? st("warn", "да") : st("ok", "нет")]]));
+      ["Tor exit node", tor ? st("warn", "да") : tor === null ? muted("нет ответа") : st("ok", "нет")]]));
   });
 
   fill(rOwner, async () => {
@@ -497,7 +606,7 @@ function ipLookup(ip) {
       vRep.set(x.vpn === "yes" || x.proxy === "yes" ? "warn" : "ok", "Адрес числится как " + esc(flags.join(", ")) + (x.operator ? " (" + esc(x.operator.name) + ")" : ""));
     } else {
       rows.push(["proxycheck.io", st("warn", "отказ")]);
-      vRep.set("warn", "Репутация: " + REP_DENIED);
+      vRep.set("info", "Репутация: " + REP_DENIED);
     }
     paint();
     rGeo.sum([loc ? esc(place(loc.country, loc.city)) : null, sub.rep ? esc(sub.rep) : "репутация неизвестна"]);
@@ -694,7 +803,6 @@ function domainLookup(d) {
   const vRu = verdict("Доступность из РФ: проверяю");
   const vOrigin = verdict("Origin за Cloudflare: проверяю");
   const vTake = verdict("Захват поддомена: проверяю");
-  const vAxfr = verdict("Перенос зоны (AXFR): проверяю");
 
   const rDns = row("d-dns", "DNS", "DoH Cloudflare из браузера. Это записи имени " + esc(d) + "; все записи зоны без AXFR не отдаёт ни один сервер.");
   const rRu = row("d-ru", "Доступность из РФ", "HTTPS-запрос к сайту с узлов Globalping в России. Отвечает на главный вопрос нашей экологии: открывается ли сайт у абонентов в РФ и какой адрес выдаёт их DNS.");
@@ -706,8 +814,8 @@ function domainLookup(d) {
   const rSub = row("d-sub", "Поддомены", "Журналы сертификатов, ip.thc.org и перебор " + WORDS.length + " частых имён. Внутренние имена без сертификатов так не найти.");
   const rOrigin = row("d-origin", "Origin за Cloudflare", "Если апекс проксируется Cloudflare, реальный сервер иногда виден через поддомены на прямом адресе. Из уже собранных поддоменов, без новых запросов.");
   const rTake = row("d-take", "Захват поддомена", "CNAME на внешний сервис (GitHub Pages, Heroku, S3 и др.), который перестал резолвиться, — брошенная запись: сервис можно занять и отвечать от имени поддомена.");
-  const rAxfr = row("d-axfr", "Перенос зоны (AXFR)", "Попытка выгрузить зону целиком с каждого NS по TCP 53. Почти всегда запрещён; если открыт — вся зона видна снаружи, грубая ошибка настройки DNS. Через воркер.");
-  const rUrl = row("d-url", "Адреса страниц", "Ссылки с главной, sitemap из robots.txt и Web Archive — три вызова воркера.");
+  const rAxfr = row("d-axfr", "Перенос зоны (AXFR)", "Попытка выгрузить зону целиком с каждого NS по TCP 53. Почти всегда запрещён; если открыт — вся зона видна снаружи, грубая ошибка настройки DNS. Через воркер, по раскрытию раздела.");
+  const rUrl = row("d-url", "Адреса страниц", "Ссылки с главной, sitemap из robots.txt и Web Archive. Sitemap и Web Archive — два вызова воркера, по раскрытию раздела.");
   const rHist = row("d-hist", "История", "Год регистрации по whois, снимки Web Archive по годам — возраст сайта и перерывы.");
 
   const zone = dohRaw(d, "SOA").then((j) => { const soa = (j.Answer || []).concat(j.Authority || []).find((a) => a.type === 6); return soa ? host(soa.name) : d; }).catch(() => d);
@@ -865,7 +973,7 @@ function domainLookup(d) {
   let resolveSub;
   const subData = new Promise((r) => { resolveSub = r; });
   (async () => {
-    let out = { records: [], wildcard: false };
+    let out = { records: [], wildcard: false, failed: 0 };
     try {
       const z = await zone;
       const names = new Map(), notes = [];
@@ -880,7 +988,7 @@ function domainLookup(d) {
       else await pool(WORDS, 10, async (w) => { if ((await doh(w + "." + z, "A").catch(() => [])).length) { add(w + "." + z, "перебор"); progress(); } });
       const all = [...names.keys()].sort().slice(0, 300), where = {}, recs2 = [];
       await pool(all, 10, async (n) => {
-        const a = await doh(n, "A").catch(() => []);
+        const a = await doh(n, "A").catch(() => { out.failed++; return []; });
         const cname = a.filter((x) => x.type === 5).map((x) => host(x.data)), ips = a.filter((x) => x.type === 1).map((x) => x.data);
         if (!ips.length && !cname.length) ips.push(...(await doh(n, "AAAA").catch(() => [])).filter((x) => x.type === 28).map((x) => x.data));
         where[n] = (cname.length ? "→ " + cname.map((x) => lnk(x)).join(" → ") + " " : "") + ips.map((x) => lnk(x)).join(", ");
@@ -895,7 +1003,7 @@ function domainLookup(d) {
 
   // Origin за Cloudflare: если апекс проксируется, ищем в поддоменах и MX реальные (не-Cloudflare) адреса
   (async () => {
-    const [r, { records }] = await Promise.all([dns, subData]);
+    const [r, { records, failed }] = await Promise.all([dns, subData]);
     const apex = recs(r, "A").concat(recs(r, "AAAA"));
     const apexCF = apex.length && apex.every(inCloudflare);
     if (!apex.length) { vOrigin.set("info", "Origin: у апекса нет A/AAAA"); rOrigin.sum(["нет адреса"]); rOrigin.body(muted("у апекса нет A/AAAA")); return; }
@@ -903,6 +1011,7 @@ function domainLookup(d) {
     const leaks = [];
     for (const rec of records) for (const ip of rec.ips) if (!inCloudflare(ip) && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|::1|fc|fd)/.test(ip)) leaks.push([rec.name, ip]);
     const uniqIps = [...new Set(leaks.map((x) => x[1]))];
+    if (!uniqIps.length && failed && failed * 2 >= records.length) { vOrigin.set("info", "Origin не проверить: DoH не ответил на " + failed + " из " + records.length + " имён"); rOrigin.sum(["нет данных"]); rOrigin.body(muted("DNS-запросы не прошли")); return; }
     if (uniqIps.length) {
       vOrigin.set("warn", "Origin может утекать мимо Cloudflare: " + esc(uniqIps.slice(0, 4).join(", ")) + " — проверь, не наш ли это реальный сервер");
       rOrigin.sum([st("warn", uniqIps.length + " кандидат" + (uniqIps.length === 1 ? "" : uniqIps.length < 5 ? "а" : "ов"))]);
@@ -915,8 +1024,9 @@ function domainLookup(d) {
 
   // Захват поддомена: CNAME на известный сервис, а имя не резолвится (брошенная запись)
   (async () => {
-    const { records, wildcard } = await subData;
+    const { records, wildcard, failed } = await subData;
     if (wildcard) { vTake.set("info", "Захват: в зоне wildcard, проверка ненадёжна"); rTake.sum(["wildcard"]); rTake.body(muted("любое имя резолвится — висячий CNAME так не отличить")); return; }
+    if (failed && failed * 2 >= records.length) { vTake.set("info", "Захват не проверить: DoH не ответил на " + failed + " из " + records.length + " имён"); rTake.sum(["нет данных"]); rTake.body(muted("DNS-запросы не прошли")); return; }
     const dangling = records.filter((rec) => rec.cnames.some((c) => TAKEOVER.test(c)) && !rec.ips.length);
     const prone = records.filter((rec) => rec.cnames.some((c) => TAKEOVER.test(c)));
     if (dangling.length) {
@@ -929,8 +1039,11 @@ function domainLookup(d) {
     rTake.body(prone.length ? kv(prone.map((rec) => [lnk(rec.name), "→ " + esc(rec.cnames.join(" → ")) + " " + (rec.ips.length ? st("ok", "резолвится") : st("bad", "НЕ резолвится — висячий"))])) : muted("CNAME на внешние сервисы не найдены"));
   })();
 
-  // Перенос зоны (AXFR) — через воркер, TCP 53 к каждому NS
-  (async () => {
+  // Перенос зоны (AXFR) — через воркер, TCP 53 к каждому NS; по раскрытию раздела, вердикт — после проверки
+  let vAxfr = null;
+  rAxfr.onOpen(async () => {
+    vAxfr = verdict("Перенос зоны (AXFR): проверяю");
+    rAxfr.sum(["проверяю"]); rAxfr.body(muted("проверяю"));
     try {
       const j = await getJSON("/axfr?d=" + encodeURIComponent(await zone), 45000);
       const srv = j.servers || [];
@@ -957,11 +1070,13 @@ function domainLookup(d) {
       vAxfr.set("info", "Перенос зоны: " + esc(errText(e)));
       rAxfr.sum([esc(errText(e))]); rAxfr.body(muted(errText(e)));
     }
-  })();
+  }, "раскрыть, чтобы проверить (1 вызов воркера)");
 
   // Адреса страниц: три источника, показываем по мере готовности
   const parts = { home: null, sitemap: null, wayback: null };
+  let urlOpen = false;
   const renderUrls = () => {
+    if (!urlOpen) return;
     const all = new Set();
     const sec = (title, key, urls, extra) => {
       const p = parts[key];
@@ -985,12 +1100,15 @@ function domainLookup(d) {
   renderUrls();
   const take = (key, p) => p.then((v) => { parts[key] = v; }, (e) => { parts[key] = { error: errText(e) }; }).then(renderUrls);
   take("home", home);
-  take("sitemap", site("sitemap"));
-  const wayback = site("wayback");
-  take("wayback", wayback);
+  // Sitemap и Web Archive — по раскрытию «Адресов страниц» или «Истории»: по вызову воркера каждый
+  let wayback = null;
+  const loadWayback = () => { if (!wayback) { wayback = site("wayback"); take("wayback", wayback); } return wayback; };
+  let sitemapAsked = false;
+  rUrl.onOpen(() => { urlOpen = true; renderUrls(); if (!sitemapAsked) { sitemapAsked = true; take("sitemap", site("sitemap")); } loadWayback(); }, "раскрыть: ссылки с главной, sitemap и Web Archive (2 вызова воркера)");
+  rHist.onOpen(() => fill(rHist, histFill), "раскрыть: возраст домена и Web Archive (1 вызов воркера)");
 
-  fill(rHist, async () => {
-    const [w, wb] = await Promise.allSettled([whoisInfo, wayback]);
+  async function histFill() {
+    const [w, wb] = await Promise.allSettled([whoisInfo, loadWayback()]);
     const created = w.status === "fulfilled" ? w.value.created : null;
     const years = wb.status === "fulfilled" ? (wb.value.years || []) : [];
     const ys = years.map((y) => y.year);
@@ -1005,7 +1123,7 @@ function domainLookup(d) {
       ["По годам", years.length ? years.map((y) => esc(y.year) + (y.status && y.status !== "200" && y.status !== "-" ? " (" + esc(y.status) + ")" : "")).join(", ") : null],
       ["Смотреть", ext("https://web.archive.org/web/*/" + d, "web.archive.org")],
     ]));
-  });
+  }
 }
 
 // ═══════ Маршрутизация ═════════════════════════════════════

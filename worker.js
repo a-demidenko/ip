@@ -47,7 +47,7 @@ export default {
     if (url.pathname === "/whois") return whois(url);
     if (url.pathname === "/site") return site(url);
     if (url.pathname === "/axfr") return axfr(url);
-    if (url.pathname === "/rep") return rep(url, env);
+    if (url.pathname === "/rep") return rep(request, env);
 
     // --- Прежний адрес инструментов ---
     if (url.pathname === "/x") {
@@ -107,6 +107,7 @@ async function collectInfo(request, withPtr) {
       helloLength: cf.tlsClientHelloLength ?? null,
       ciphersSha1: cf.tlsClientCiphersSha1 ?? null,
       extensionsSha1: cf.tlsClientExtensionsSha1 ?? null,
+      keyExchangeGroup: cf.tlsClientKeyExchangeGroup ?? null, // X25519MLKEM768 у Chromium 131+
     },
     http: {
       protocol: cf.httpProtocol ?? null,

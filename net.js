@@ -3,7 +3,9 @@
 //  /scan  — TCP-сканер портов с кромки Cloudflare (cloudflare:sockets)
 //  /whois — whois по TCP 43 (у .ru нет RDAP)
 //  /site  — URL домена: главная, robots.txt + sitemap, Wayback
-//  Всё, на что есть публичный API с CORS, страница /x спрашивает сама.
+//  /axfr  — перенос зоны по TCP 53
+//  /rep   — репутация proxycheck.io с серверным ключом
+//  Всё, на что есть публичный API с CORS, страница спрашивает сама.
 // ============================================================
 
 import { connect } from "cloudflare:sockets";
@@ -438,16 +440,25 @@ function parseAxfr(buf) {
 // ─── /rep?ip= — репутация через proxycheck.io с ключом ──────
 // Браузеру proxycheck не отдаёт CORS и без ключа отказывает «подозрительным» адресам.
 // Через воркер ключ остаётся серверным, а ответ приходит всегда.
-export async function rep(url, env) {
-  const ip = (url.searchParams.get("ip") ?? "").trim();
-  if (!ip) return json({ error: "нужен ip" }, 400);
-  if (!env.PROXYCHECK_KEY) return json({ error: "ключ не задан" }, 503);
+// Квота ключа — 1000 запросов в сутки: только один корректный IP и только со своей страницы
+// (браузер шлёт Sec-Fetch-Site; чужой сайт получит отказ, CORS для /rep не отдаём).
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const isIp = (s) => IPV4.test(s) || (s.includes(":") && /^[0-9a-f:.]{2,45}$/i.test(s) && s.split("::").length <= 2);
+const repJson = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, max-age=1800" } });
+export async function rep(request, env) {
+  const url = new URL(request.url);
+  const site = request.headers.get("Sec-Fetch-Site");
+  if (site && site !== "same-origin") return repJson({ error: "только со своей страницы" }, 403);
+  const ip = (url.searchParams.get("ip") ?? "").trim().toLowerCase();
+  if (!isIp(ip)) return repJson({ error: "нужен один IP" }, 400);
+  if (!env.PROXYCHECK_KEY) return repJson({ error: "ключ не задан" }, 503);
   try {
     const r = await fetchT(`https://proxycheck.io/v2/${encodeURIComponent(ip)}?vpn=3&asn=1&key=${env.PROXYCHECK_KEY}`, 10000);
     const j = await r.json();
-    if (j.status !== "ok" || !j[ip]) return json({ error: j.message || "нет данных" }, 502);
-    return json(j[ip]);
+    if (j.status !== "ok" || !j[ip]) return repJson({ error: j.message || "нет данных" }, 502);
+    return repJson(j[ip]);
   } catch (e) {
-    return json({ error: String(e?.message ?? e) }, 502);
+    return repJson({ error: String(e?.message ?? e) }, 502);
   }
 }

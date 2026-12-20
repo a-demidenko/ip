@@ -54,7 +54,7 @@ export function page(info) {
 <footer>
   <a href="/api">JSON</a>
   <a href="/ip">только IP</a>
-  <span>Запросы к открытым источникам идут из браузера; воркер только сканирует порты, спрашивает whois и читает сайты.</span>
+  <span>Запросы к открытым источникам идут из браузера; воркер только сканирует порты, спрашивает whois и репутацию, читает сайты и проверяет перенос зоны.</span>
 </footer>
 <script>window.WHOIP = ${JSON.stringify(info).replace(/</g, "\\u003c")};</script>
 <script>${client.replace(/<\/script/gi, "<\\/script")}</script>
