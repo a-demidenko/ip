@@ -512,7 +512,7 @@ function mine() {
   const loadSnap = () => { try { return JSON.parse(localStorage.getItem(SNAP_KEY) || "null"); } catch { return null; } };
   const fmtTime = (t) => new Date(t).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   const saved = loadSnap();
-  const vCmp = saved ? verdict("Сравнение с замером: проверяю") : null;
+  const vCmp = saved ? verdict("Сравнение: проверяю") : null;
   let ready = false;
 
   const compare = () => {
@@ -537,7 +537,7 @@ function mine() {
     }
     rCmp.body(btns + table + '<pre id="cmp-out" hidden></pre>');
     const c = compare();
-    rCmp.sum([saved ? "замер от " + esc(fmtTime(saved.t)) : "замера нет", c ? (c.changedIp ? "адрес сменился" : "адрес тот же") : null, c && c.same.length ? st("warn", "прежними: " + c.same.length) : null]);
+    rCmp.sum([saved ? "замер от " + esc(fmtTime(saved.t)) : "замера нет", c ? (c.changedIp ? "адрес сменился" : "адрес тот же") : null, c && c.changedIp && c.same.length ? st("warn", "прежними: " + c.same.length) : null]);
     $("cmp-save").onclick = () => {
       try { localStorage.setItem(SNAP_KEY, JSON.stringify({ t: Date.now(), data: cur })); } catch {}
       $("cmp-save").textContent = "Запомнено — смените сеть и откройте страницу заново";
@@ -570,7 +570,10 @@ function mine() {
     catch { b.textContent = "Скопировать не удалось — текст ниже"; }
   };
   renderCmp();
-  Promise.allSettled([probes, dnsDone, rtcDone, svcDone, lineDone]).then(() => { ready = true; renderCmp(); cmpVerdict(); });
+  // Кнопки — не позже 8 с: bash.ws (DNS) бывает долгим. Вердикт сравнения — когда готово всё
+  const allDone = Promise.allSettled([probes, dnsDone, rtcDone, svcDone, lineDone]);
+  Promise.race([allDone, sleep(8000)]).then(() => { ready = true; renderCmp(); });
+  allDone.then(() => { renderCmp(); cmpVerdict(); });
 
   // Стабильность: по кнопке, 1 разогрев + 20 запросов к speed.cloudflare.com
   rStab.sum(["не проверялась"]);
