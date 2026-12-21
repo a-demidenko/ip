@@ -16,6 +16,11 @@ const lnk = (q, text) => '<a href="/?q=' + encodeURIComponent(q) + '">' + esc(te
 const safeUrl = (url) => { try { const u = new URL(url); return u.protocol === "https:" || u.protocol === "http:" ? u.href : null; } catch { return null; } };
 const ext = (url, text) => { const u = safeUrl(url); return u ? '<a href="' + esc(u) + '" target="_blank" rel="noopener">' + esc(text) + "</a>" : esc(text); };
 const tag = (s) => '<span class="tag">' + esc(s) + "</span>";
+// Отчёт наружу — без точных адресов: последний октет IPv4 и хвост IPv6 скрыты
+const maskIp = (s) => String(s ?? "")
+  .replace(/\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\b/g, "$1.x")
+  .replace(/\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}/gi, (m) => m.split(":").slice(0, 2).filter(Boolean).join(":") + "::x");
+const LEVEL_TEXT = { ok: "норма", warn: "внимание", bad: "проблема", info: "нет данных", wait: "проверяется" };
 const muted = (s) => '<span class="empty">' + esc(s) + "</span>";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const errText = (e) => (e && e.name === "TimeoutError") ? "нет ответа" : ((e && e.message) || "ошибка");
@@ -216,6 +221,11 @@ function mine() {
   const navRtt = nav0 && nav0.responseStart ? Math.round(nav0.responseStart - nav0.requestStart) : null;
   const rConn = row("conn", "Соединение", "IPv4 и IPv6 — запрос на 1.1.1.1 и 2606:4700:4700::1111 по адресу, без DNS: браузер не может подменить протокол. RTT Cloudflare — до того, кто открыл соединение; RTT браузера — до самого браузера. Потери и ретрансмиты — по замеру speed.cloudflare.com (заголовок Server-Timing).");
   const rSvc = row("svc", "Сервисы", "Адрес и страна, которые видят сами сервисы: запрос из браузера к /cdn-cgi/trace на их домене. Разный адрес у разных сервисов — раздельная маршрутизация по доменам.");
+  const rCmp = row("cmp", "Отчёт и сравнение", "Запомнить замер — до включения VPN или на одном выходе. Затем включить VPN или сменить выход и открыть страницу заново: таблица покажет, что изменилось, а что осталось прежним. Замер хранится только в этом браузере. Отчёт — текст без точных адресов, чтобы переслать.");
+  const rStab = row("stab", "Стабильность линии", "20 запросов подряд к speed.cloudflare.com: время каждого запроса из браузера (это не ICMP ping), медиана, p95, разброс и таймауты. Потери и ретрансмиты — TCP со стороны Cloudflare. Удобно сравнивать выходы VPN: проверить, запомнить замер, переключить выход, проверить снова.");
+  // Текущий замер: из него — сравнение с запомненным и отчёт
+  const cur = { ip, country: S.geo.country, asn: S.network.asn ? "AS" + S.network.asn + " " + (S.network.org || "") : null,
+    proto: S.http.protocol, edgeRtt, navRtt, kex: S.tls.keyExchangeGroup || null };
   const rNet = row("net", "Сеть");
   const rGeo = row("geo", "Гео и время", "Страна и город — по базе Cloudflare для адреса соединения.");
   const rRep = row("rep", "Репутация", "proxycheck.io через воркер (ключ серверный): тип сети, признак VPN и прокси, оператор. Домашний адрес с пометкой «прокси» — признак прокси-SDK на каком-то устройстве в сети.");
@@ -244,8 +254,10 @@ function mine() {
     }
     const rtt = q && q.rtt ? Math.round(q.rtt / 1000) : null, lost = q ? Number(q.lost || 0) : 0, retrans = q ? Number(q.retrans || 0) : 0;
     const l4txt = q ? "RTT " + rtt + " мс, мин. " + Math.round((q.min_rtt || 0) / 1000) + " мс, потерь " + lost + ", ретрансмитов " + retrans : "без Server-Timing";
-    if (lost || retrans) vLine.set("warn", "Связь с Cloudflare: 64 КБ получены, но есть потери — " + esc(l4txt));
+    // Один-два повтора на старте соединения — норма; потеря или много повторов — линия шумит
+    if (lost || retrans >= 3) vLine.set("warn", "Связь с Cloudflare: 64 КБ получены, но есть потери или повторы — " + esc(l4txt));
     else vLine.set("ok", "Связь с Cloudflare: 64 КБ получены без обрыва" + (rtt != null ? ", RTT " + rtt + " мс, потерь нет" : ""));
+    cur.line = rtt != null ? "RTT " + rtt + " мс, потерь " + lost + ", ретрансмитов " + retrans : null;
     return "64 КБ получены, " + esc(l4txt);
   })();
 
@@ -279,6 +291,7 @@ function mine() {
     ]));
     hero.sub([...subBase, ptr ? esc(ptr) : null]);
     lineDone.then((t) => { const el = $("line-l4"); if (el) el.innerHTML = t; });
+    cur.v4 = v4.ip || "нет"; cur.v6 = v6.ip || "нет";
     return { v4: v4.ip || null, v6: v6.ip || null, v4src: v4.src, v6src: v6.src, warp };
   })();
 
@@ -313,7 +326,7 @@ function mine() {
   })();
 
   // Выход к сервисам: какой адрес и страну видят Claude и OpenAI
-  fill(rSvc, async () => {
+  const svcDone = fill(rSvc, async () => {
     const res = await Promise.all(SERVICES_TRACE.map(async ([name, h]) => {
       try { return { name, h, t: parseTrace(await getText("https://" + h + "/cdn-cgi/trace", 6000)) }; }
       catch (e) { return { name, h, error: errText(e) }; }
@@ -328,6 +341,7 @@ function mine() {
         (AI_BLOCKED.has(x.t.loc) ? " " + st("bad", "сервис здесь не работает") : "") +
         '<br><span class="empty">' + esc([x.t.colo, x.t.http, x.t.tls, x.t.kex, x.t.warp && x.t.warp !== "off" ? "WARP " + x.t.warp : null].filter(Boolean).join(", ")) + "</span>"
       : muted("нет ответа: " + x.error)])));
+    cur.svc = okRes.length ? [...new Set(okRes.map((x) => x.t.ip + " (" + x.t.loc + ")"))].sort().join(", ") : null;
     const failed = res.length - okRes.length;
     const tail = failed ? " (" + failed + " не ответили)" : "";
     if (!okRes.length) { vSvc.set("info", "Выход к сервисам не проверить: Claude и OpenAI не ответили"); return; }
@@ -399,7 +413,7 @@ function mine() {
   })();
 
   // DNS-утечка
-  (async () => {
+  const dnsDone = (async () => {
     try {
       const id = (await getText("https://bash.ws/id", 6000)).trim();
       for (let i = 1; i <= 6; i++) new Image().src = "https://" + i + "." + id + ".bash.ws/";
@@ -421,6 +435,7 @@ function mine() {
       else if (isPublic) vDns.set("ok", "DNS через публичный резолвер: " + where);
       else if (ccs.length && !ccs.includes((S.geo.country || "").toUpperCase())) vDns.set("warn", "DNS-резолверы в другой стране, чем адрес соединения: " + where);
       else vDns.set("ok", "DNS-резолверы: " + where);
+      cur.dns = orgs.slice().sort().join(", ") + " (" + ccs.slice().sort().join(", ") + ")";
       rDns.sum([dns.length + " сервер" + (dns.length === 1 ? "" : dns.length < 5 ? "а" : "ов"), esc(orgs.join(", ")), esc(ccs.join(", "))]);
       rDns.body(kv(dns.map((x) => [esc(x.ip), esc(x.asn || x.org || "") + " " + tag(country(x.country))])));
     } catch (e) {
@@ -450,7 +465,7 @@ function mine() {
   })();
 
   // WebRTC
-  (async () => {
+  const rtcDone = (async () => {
     const cands = [];
     try {
       const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
@@ -475,6 +490,7 @@ function mine() {
     const isPrivate = (a) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|fc|fd)/.test(a) || a === "::1";
     rRtc.body(kv(uniq.map((c) => [esc(c.type) + (c.address.endsWith(".local") ? tag("mDNS") : isPrivate(c.address) ? tag("локальный") : c.type === "srflx" ? tag("публичный") : ""), esc(c.address + ":" + c.port)])));
     const srflx = uniq.filter((c) => c.type === "srflx").map((c) => c.address);
+    cur.rtc = srflx.length ? srflx.slice().sort().join(", ") : "нет публичного";
     rRtc.sum([srflx.length ? esc(srflx.join(", ")) : "публичного адреса нет", uniq.length + " кандидат" + (uniq.length === 1 ? "" : uniq.length < 5 ? "а" : "ов")]);
     if (!srflx.length) { vRtc.set("ok", "WebRTC не раскрывает публичный адрес"); return; }
     // srflx того же семейства должен совпасть с адресом соединения; другое семейство — с прямым замером
@@ -484,6 +500,114 @@ function mine() {
     if (leaked.length) vRtc.set("bad", "WebRTC выдаёт " + esc(leaked.join(", ")) + " — не адрес соединения, прокси обходится");
     else vRtc.set("ok", "WebRTC показывает адрес соединения, утечки нет");
   })();
+
+  // ─── Сравнение «до и после», отчёт, стабильность ─────────
+  const SNAP_KEY = "ip.snap";
+  const FIELDS = [["ip", "Адрес соединения"], ["country", "Страна"], ["asn", "Сеть"], ["v4", "IPv4"], ["v6", "IPv6"],
+    ["dns", "DNS-резолверы"], ["rtc", "WebRTC"], ["svc", "Claude и OpenAI видят"], ["proto", "Протокол"],
+    ["edgeRtt", "RTT Cloudflare, мс"], ["line", "Линия"], ["stab", "Стабильность"]];
+  // Если сменился адрес соединения, эти поля тоже должны смениться; прежние значения — трафик мимо нового выхода
+  const MUST_CHANGE = ["v6", "dns", "rtc", "svc"];
+  const NONE = new Set(["нет", "нет публичного"]);
+  const loadSnap = () => { try { return JSON.parse(localStorage.getItem(SNAP_KEY) || "null"); } catch { return null; } };
+  const fmtTime = (t) => new Date(t).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const saved = loadSnap();
+  const vCmp = saved ? verdict("Сравнение с замером: проверяю") : null;
+  let ready = false;
+
+  const compare = () => {
+    if (!saved) return null;
+    const changedIp = saved.data.ip !== cur.ip;
+    const same = MUST_CHANGE.filter((k) => saved.data[k] && cur[k] && !NONE.has(cur[k]) && saved.data[k] === cur[k]);
+    return { changedIp, same };
+  };
+  const renderCmp = () => {
+    const btns = '<div class="ctl"><button id="cmp-save" type="button"' + (ready ? "" : " disabled") + ">Запомнить этот замер</button>" +
+      (saved ? '<button id="cmp-forget" type="button">Забыть замер</button>' : "") +
+      '<button id="cmp-report" type="button"' + (ready ? "" : " disabled") + ">Скопировать отчёт</button></div>";
+    let table = "";
+    if (saved) {
+      const cell = (v) => v == null || v === "" ? muted("нет данных") : esc(v);
+      table = hint("Замер от " + esc(fmtTime(saved.t)) + " → сейчас") + kv(FIELDS.map(([k, label]) => {
+        const a = saved.data[k], b = cur[k];
+        if (a == null && b == null) return null;
+        const mark = a == null || b == null ? "" : String(a) === String(b) ? tag("то же") : st("warn", " изменилось");
+        return [esc(label), cell(a) + " → " + cell(b) + " " + mark];
+      }).filter(Boolean));
+    }
+    rCmp.body(btns + table + '<pre id="cmp-out" hidden></pre>');
+    const c = compare();
+    rCmp.sum([saved ? "замер от " + esc(fmtTime(saved.t)) : "замера нет", c ? (c.changedIp ? "адрес сменился" : "адрес тот же") : null, c && c.same.length ? st("warn", "прежними: " + c.same.length) : null]);
+    $("cmp-save").onclick = () => {
+      try { localStorage.setItem(SNAP_KEY, JSON.stringify({ t: Date.now(), data: cur })); } catch {}
+      $("cmp-save").textContent = "Запомнено — смените сеть и откройте страницу заново";
+    };
+    if ($("cmp-forget")) $("cmp-forget").onclick = () => { try { localStorage.removeItem(SNAP_KEY); } catch {} $("cmp-forget").textContent = "Забыто"; };
+    $("cmp-report").onclick = copyReport;
+  };
+  const labelOf = (k) => (FIELDS.find((f) => f[0] === k) || [k, k])[1];
+  const cmpVerdict = () => {
+    const c = compare();
+    if (!c) return;
+    const when = " (замер от " + esc(fmtTime(saved.t)) + ")";
+    if (!c.changedIp) vCmp.set("info", "Сравнение: адрес соединения тот же, что в замере" + when + " — сеть не менялась?");
+    else if (c.same.length) vCmp.set("warn", "После смены адреса прежними остались: " + esc(c.same.map(labelOf).join(", ")) + when + " — этот трафик идёт мимо нового выхода" + (c.same.includes("dns") ? "; одинаковый DNS — норма, если в браузере свой DoH" : ""));
+    else vCmp.set("ok", "После смены адреса сменилось и остальное: IPv6, DNS, WebRTC, выход к сервисам" + when);
+  };
+
+  const report = () => {
+    const lines = ["ip — диагностика, " + new Date().toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) + " (время браузера)",
+      "Соединение: " + [S.ip.family, country(S.geo.country), cur.asn, S.http.protocol, edgeRtt != null ? "RTT Cloudflare " + edgeRtt + " мс" : null].filter(Boolean).join(", "), ""];
+    for (const li of verdicts.querySelectorAll("li")) lines.push("[" + (LEVEL_TEXT[li.className] || li.className) + "] " + li.lastChild.textContent);
+    if (cur.stab) lines.push("", "Стабильность линии: " + cur.stab);
+    lines.push("", "Адреса скрыты: последний октет IPv4 и хвост IPv6.");
+    return maskIp(lines.join("\n"));
+  };
+  const copyReport = async () => {
+    const text = report(), out = $("cmp-out"), b = $("cmp-report");
+    out.textContent = text; out.hidden = false; // текст виден сразу: буфер обмена может спросить разрешение
+    try { await navigator.clipboard.writeText(text); b.textContent = "Отчёт скопирован"; }
+    catch { b.textContent = "Скопировать не удалось — текст ниже"; }
+  };
+  renderCmp();
+  Promise.allSettled([probes, dnsDone, rtcDone, svcDone, lineDone]).then(() => { ready = true; renderCmp(); cmpVerdict(); });
+
+  // Стабильность: по кнопке, 1 разогрев + 20 запросов к speed.cloudflare.com
+  rStab.sum(["не проверялась"]);
+  rStab.body('<div class="ctl"><button id="st-go" type="button">Проверить: 20 запросов</button></div><div id="st-out"></div>');
+  $("st-go").onclick = async () => {
+    const b = $("st-go"), out = $("st-out");
+    b.disabled = true;
+    const times = []; let timeouts = 0, q = null;
+    for (let i = 0; i <= 20; i++) {
+      const t0 = performance.now();
+      try {
+        const r = await fetch("https://speed.cloudflare.com/__down?bytes=0", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+        await r.arrayBuffer();
+        if (i) times.push(performance.now() - t0); // первый — разогрев: DNS, TCP, TLS
+        const m = /cfL4;desc="\?([^"]+)"/.exec(r.headers.get("server-timing") || "");
+        if (m) q = Object.fromEntries(new URLSearchParams(m[1]));
+      } catch { if (i) timeouts++; }
+      out.textContent = "запрос " + i + " из 20";
+    }
+    b.disabled = false; b.textContent = "Проверить ещё раз";
+    if (!times.length) { rStab.sum([st("bad", "все 20 запросов без ответа")]); out.innerHTML = muted("speed.cloudflare.com не ответил"); return; }
+    const s = times.slice().sort((x, y) => x - y), at = (p) => s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)];
+    const med = Math.round(at(0.5)), p95 = Math.round(at(0.95)), min = Math.round(s[0]);
+    let jit = 0; for (let i = 1; i < times.length; i++) jit += Math.abs(times[i] - times[i - 1]);
+    jit = times.length > 1 ? Math.round(jit / (times.length - 1)) : 0;
+    const lost = q ? Number(q.lost || 0) : null, retrans = q ? Number(q.retrans || 0) : null;
+    const bad = timeouts > 0 || lost > 0, shaky = jit > 30 || p95 > 2 * med + 20;
+    cur.stab = "медиана " + med + " мс, p95 " + p95 + " мс, разброс " + jit + " мс, таймаутов " + timeouts + (lost != null ? ", потерь TCP " + lost : "");
+    rStab.sum([st(bad ? "bad" : shaky ? "warn" : "ok", "медиана " + med + " мс"), "p95 " + p95 + " мс", "разброс " + jit + " мс", timeouts ? st("bad", "таймаутов " + timeouts) : null]);
+    out.innerHTML = kv([
+      ["Запросов", times.length + " из 20" + (timeouts ? ", " + st("bad", "таймаутов " + timeouts) : "")],
+      ["Минимум", min + " мс"], ["Медиана", med + " мс"], ["p95", p95 + " мс"],
+      ["Разброс (jitter)", st(jit > 30 ? "warn" : "ok", jit + " мс")],
+      ["TCP со стороны Cloudflare", q ? "RTT " + Math.round(q.rtt / 1000) + " мс, мин. " + Math.round(q.min_rtt / 1000) + " мс, отправлено пакетов " + esc(q.sent) + ", потерь " + lost + ", ретрансмитов " + retrans : muted("нет Server-Timing")],
+    ]);
+    renderCmp();
+  };
 
   // Браузер
   (() => {

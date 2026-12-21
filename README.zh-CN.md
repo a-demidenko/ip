@@ -31,6 +31,9 @@
 - 浏览器时区与 IP 地理位置对比；
 - 与 Cloudflare 的链路：从 `speed.cloudflare.com` 下载 64 KB，RTT、丢包和重传，约 16 KB 处断开；
 - TLS 中间人：Chromium 131+ 却没有后量子密钥 `X25519MLKEM768`；
+- 前后对比：保存一次测量，切换网络或 VPN 出口后重新打开页面，即可看到哪些没有变化（IPv6、DNS、WebRTC、服务看到的地址）。测量只保存在浏览器中；
+- 按需测试链路稳定性：向 `speed.cloudflare.com` 发送 20 个请求，显示中位数、p95、抖动、超时；
+- 一键报告：不含完整地址的纯文本，便于转发；
 - 地址信誉（proxycheck.io）、TLS、HTTP 版本。
 
 **搜索**（`/?q=`）— IP、域名、URL 或 AS，不刷新页面：

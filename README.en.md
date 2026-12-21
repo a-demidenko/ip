@@ -32,6 +32,10 @@ is loaded from third parties for looks. The interface is in Russian.
 - browser time zone vs. IP geolocation;
 - link to Cloudflare: 64 KB from `speed.cloudflare.com`, RTT, loss and retransmits, a cut-off at ~16 KB;
 - TLS intermediary: Chromium 131+ without the post-quantum key `X25519MLKEM768`;
+- before/after comparison: save a measurement, switch the network or VPN exit, reload — you see what stayed the same
+  (IPv6, DNS, WebRTC, the address services see). The measurement stays in the browser;
+- link stability on demand: 20 requests to `speed.cloudflare.com`, median, p95, jitter, timeouts;
+- one-click report: plain text without exact addresses, ready to share;
 - address reputation (proxycheck.io), TLS, HTTP version.
 
 **Search** (`/?q=`) — IP, domain, URL or AS, without reloading the page:
